@@ -312,18 +312,26 @@ async function main() {
   }
 
   const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
+  const totalSeconds = elapsedMs / 1000;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds - minutes * 60;
+  const formattedDuration = `${minutes}m ${seconds.toFixed(1)}s`;
   console.log(`
 Download complete.
   Matched assets: ${totalAssets}
   Downloaded: ${downloaded}
   Skipped (existing): ${skipped}
-  Duration: ${elapsedMs.toFixed(0)} ms
+  Duration: ${formattedDuration}
 `);
 }
 
 main().catch((error) => {
   const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
+  const totalSeconds = elapsedMs / 1000;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds - minutes * 60;
+  const formattedDuration = `${minutes}m ${seconds.toFixed(1)}s`;
   console.error(`Unexpected error: ${error.message}`);
-  console.error(`Elapsed time: ${elapsedMs.toFixed(0)} ms`);
+  console.error(`Elapsed time: ${formattedDuration}`);
   process.exit(1);
 });
