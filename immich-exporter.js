@@ -131,6 +131,8 @@ function buildSearchPayload({ page, pageSize, startDate, endDate }) {
   return payload;
 }
 
+const startTime = process.hrtime.bigint();
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -309,15 +311,19 @@ async function main() {
     }
   }
 
+  const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
   console.log(`
 Download complete.
   Matched assets: ${totalAssets}
   Downloaded: ${downloaded}
   Skipped (existing): ${skipped}
+  Duration: ${elapsedMs.toFixed(0)} ms
 `);
 }
 
 main().catch((error) => {
+  const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
   console.error(`Unexpected error: ${error.message}`);
+  console.error(`Elapsed time: ${elapsedMs.toFixed(0)} ms`);
   process.exit(1);
 });
