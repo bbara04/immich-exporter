@@ -5,6 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
 const { Readable } = require('stream');
+let Agent;
+try {
+  ({ Agent } = require('undici'));
+} catch (error) {
+  Agent = null;
+}
 
 function printUsage() {
   console.log(`Immich Exporter
@@ -179,6 +185,13 @@ function buildSearchPayload({ page, pageSize, startDate, endDate }) {
 }
 
 const startTime = process.hrtime.bigint();
+const httpAgent = Agent
+  ? new Agent({
+      connections: 128,
+      keepAliveTimeout: 10_000,
+      keepAliveMaxTimeout: 60_000,
+    })
+  : null;
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
@@ -254,38 +267,69 @@ async function main() {
     'x-api-key': apiKey,
   };
 
-  let page = 1;
   let totalAssets = 0;
   let downloaded = 0;
   let skipped = 0;
   const downloadTasks = [];
   const downloadLimiter = dryRun ? null : createLimiter(concurrency);
 
-  while (true) {
-    const payload = buildSearchPayload({ page, pageSize, startDate, endDate });
-    const searchUrl = `${baseUrl}/api/search/metadata`;
+  const searchUrl = `${baseUrl}/api/search/metadata`;
+  const getPage = async (pageNumber) => {
+    const payload = buildSearchPayload({ page: pageNumber, pageSize, startDate, endDate });
+    const options = {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    };
+    if (httpAgent) {
+      options.dispatcher = httpAgent;
+    }
+    return fetchJson(searchUrl, options);
+  };
 
-    let searchResult;
-    try {
-      searchResult = await fetchJson(searchUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
+  let currentPageNumber = 1;
+  let currentPagePromise = getPage(currentPageNumber).catch((error) => {
+    console.error(`Failed to search assets on page ${currentPageNumber}: ${error.message}`);
+    process.exit(1);
+  });
+
+  while (currentPagePromise) {
+    const searchResult = await currentPagePromise;
+    const assets = searchResult.assets && Array.isArray(searchResult.assets.items) ? searchResult.assets.items : [];
+
+    let nextPagePromise = null;
+    const rawNextPage = searchResult.assets ? searchResult.assets.nextPage : null;
+    let nextPageNumber = null;
+    if (rawNextPage) {
+      const numericNextPage = Number(rawNextPage);
+      if (!Number.isNaN(numericNextPage)) {
+        nextPageNumber = numericNextPage;
+      } else if (assets.length === pageSize) {
+        console.warn(`Non-numeric nextPage value "${rawNextPage}". Falling back to sequential pagination.`);
+        nextPageNumber = currentPageNumber + 1;
+      }
+    }
+    if (!nextPageNumber && assets.length === pageSize) {
+      nextPageNumber = currentPageNumber + 1;
+    }
+    if (nextPageNumber) {
+      const candidatePage = nextPageNumber;
+      nextPagePromise = getPage(candidatePage).catch((error) => {
+        console.error(`Failed to search assets on page ${candidatePage}: ${error.message}`);
+        process.exit(1);
       });
-    } catch (error) {
-      console.error(`Failed to search assets on page ${page}: ${error.message}`);
-      process.exit(1);
+    } else {
+      nextPagePromise = null;
     }
 
-    const assets = (searchResult.assets && Array.isArray(searchResult.assets.items)) ? searchResult.assets.items : [];
     if (assets.length === 0) {
-      if (page === 1) {
+      if (currentPageNumber === 1) {
         console.log('No assets matched the provided filters.');
       }
       break;
     }
 
-    console.log(`Processing page ${page} (${assets.length} assets)...`);
+    console.log(`Processing page ${currentPageNumber} (${assets.length} assets)...`);
 
     for (const asset of assets) {
       totalAssets += 1;
@@ -329,10 +373,14 @@ async function main() {
           const downloadUrl = `${baseUrl}/api/assets/${asset.id}/original`;
           let response;
           try {
-            response = await fetch(downloadUrl, {
+            const requestOptions = {
               method: 'GET',
               headers: downloadHeaders,
-            });
+            };
+            if (httpAgent) {
+              requestOptions.dispatcher = httpAgent;
+            }
+            response = await fetch(downloadUrl, requestOptions);
           } catch (error) {
             console.error(`[worker ${workerId}] Failed to download ${asset.id}: ${error.message}`);
             return;
@@ -361,22 +409,12 @@ async function main() {
       );
     }
 
-    const nextPage = searchResult.assets ? searchResult.assets.nextPage : null;
-    if (!nextPage) {
-      if (assets.length < pageSize) {
-        break;
-      }
-      page += 1;
-      continue;
+    if (!nextPagePromise) {
+      break;
     }
 
-    const numericNextPage = Number(nextPage);
-    if (!Number.isNaN(numericNextPage)) {
-      page = numericNextPage;
-    } else {
-      console.warn(`Non-numeric nextPage value "${nextPage}". Falling back to sequential pagination.`);
-      page += 1;
-    }
+    currentPageNumber = nextPageNumber;
+    currentPagePromise = nextPagePromise;
   }
 
   if (!dryRun) {
@@ -397,13 +435,19 @@ Download complete.
 `);
 }
 
-main().catch((error) => {
-  const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
-  const totalSeconds = elapsedMs / 1000;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds - minutes * 60;
-  const formattedDuration = `${minutes}m ${seconds.toFixed(1)}s`;
-  console.error(`Unexpected error: ${error.message}`);
-  console.error(`Elapsed time: ${formattedDuration}`);
-  process.exit(1);
-});
+main()
+  .catch((error) => {
+    const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;
+    const totalSeconds = elapsedMs / 1000;
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds - minutes * 60;
+    const formattedDuration = `${minutes}m ${seconds.toFixed(1)}s`;
+    console.error(`Unexpected error: ${error.message}`);
+    console.error(`Elapsed time: ${formattedDuration}`);
+    process.exit(1);
+  })
+  .finally(async () => {
+    if (httpAgent) {
+      await httpAgent.close().catch(() => {});
+    }
+  });

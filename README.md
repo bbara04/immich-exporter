@@ -64,4 +64,5 @@ node immich-exporter.js --dry-run --base-url ... --api-key ...
 
 - Downloads are executed in parallel using a configurable worker pool (`--concurrency`). Increase the value carefully if your server or network can handle more simultaneous transfers.
 - Console output labels each completed download (or skipped file) with the worker ID that handled it, making it easier to trace parallel activity.
+- Metadata requests are pipelined so the next page is fetched while the current batch of downloads is queued, and a keep-alive HTTP agent reuses connections for faster transfers.
 - If you plan on downloading large collections, consider increasing `--page-size` to reduce the number of metadata queries.
