@@ -21,6 +21,7 @@ Options:
   --end-date        Inclusive UTC date or date-time filter
   --output          Destination folder (default: ./downloads)
   --page-size       Number of assets per request (default: 100, max: 1000)
+  --concurrency     Parallel downloads (default: 4)
   --dry-run         Only list matching assets without downloading
   --help            Show this message
 
@@ -75,6 +76,52 @@ function toUtcISOString(value, { endOfDay = false } = {}) {
 
 async function ensureDirectory(dirPath) {
   await fs.promises.mkdir(dirPath, { recursive: true });
+}
+
+function createLimiter(limit) {
+  let active = 0;
+  const queue = [];
+  const availableIds = Array.from({ length: limit }, (_, index) => index + 1);
+
+  const run = (fn, resolve, reject) => {
+    const workerId = availableIds.shift();
+    if (workerId === undefined) {
+      queue.unshift({ fn, resolve, reject });
+      return;
+    }
+    active += 1;
+    Promise.resolve()
+      .then(() => fn(workerId))
+      .then((result) => {
+        active -= 1;
+        availableIds.push(workerId);
+        resolve(result);
+        next();
+      })
+      .catch((error) => {
+        active -= 1;
+        availableIds.push(workerId);
+        reject(error);
+        next();
+      });
+  };
+
+  const next = () => {
+    if (queue.length === 0 || active >= limit || availableIds.length === 0) {
+      return;
+    }
+    const { fn, resolve, reject } = queue.shift();
+    run(fn, resolve, reject);
+  };
+
+  return (fn) =>
+    new Promise((resolve, reject) => {
+      if (active < limit && availableIds.length > 0) {
+        run(fn, resolve, reject);
+      } else {
+        queue.push({ fn, resolve, reject });
+      }
+    });
 }
 
 function resolveBaseUrl(rawUrl) {
@@ -162,6 +209,12 @@ async function main() {
     process.exit(1);
   }
 
+  const concurrency = args.concurrency ? Number.parseInt(args.concurrency, 10) : 4;
+  if (Number.isNaN(concurrency) || concurrency < 1) {
+    console.error('Error: --concurrency must be a positive integer');
+    process.exit(1);
+  }
+
   let startDate;
   let endDate;
   try {
@@ -182,6 +235,7 @@ async function main() {
   Output directory: ${outputDir}
   Date filter: ${startDate || 'none'} -> ${endDate || 'none'}
   Page size: ${pageSize}
+  Concurrency: ${dryRun ? 'n/a (dry-run)' : concurrency}
   Mode: ${dryRun ? 'dry run (no downloads)' : 'download'}
 `);
 
@@ -204,6 +258,8 @@ async function main() {
   let totalAssets = 0;
   let downloaded = 0;
   let skipped = 0;
+  const downloadTasks = [];
+  const downloadLimiter = dryRun ? null : createLimiter(concurrency);
 
   while (true) {
     const payload = buildSearchPayload({ page, pageSize, startDate, endDate });
@@ -240,57 +296,69 @@ async function main() {
       const assetDate = timestamp ? new Date(timestamp) : null;
       const year = assetDate ? assetDate.getUTCFullYear() : 'unknown';
       const month = assetDate ? String(assetDate.getUTCMonth() + 1).padStart(2, '0') : '00';
-      const targetDir = path.join(outputDir, String(year), String(month));
       const originalFileName = asset.originalFileName || `${asset.id}`;
-      const destinationPath = path.join(targetDir, originalFileName);
+      const relativePath = path.join(String(year), String(month), originalFileName);
 
       if (dryRun) {
-        console.log(`[dry-run] ${asset.id} -> ${path.join(String(year), String(month), originalFileName)}`);
+        console.log(`[dry-run] ${asset.id} -> ${relativePath}`);
         continue;
       }
 
-      try {
-        await ensureDirectory(targetDir);
-      } catch (error) {
-        console.error(`Failed to create directory ${targetDir}: ${error.message}`);
-        process.exit(1);
-      }
+      const task = downloadLimiter(async (workerId) => {
+          const targetDir = path.join(outputDir, String(year), String(month));
+          const destinationPath = path.join(targetDir, originalFileName);
 
-      const exists = await fs.promises
-        .access(destinationPath, fs.constants.F_OK)
-        .then(() => true)
-        .catch(() => false);
+          try {
+            await ensureDirectory(targetDir);
+          } catch (error) {
+            console.error(`[worker ${workerId}] Failed to create directory ${targetDir}: ${error.message}`);
+            return;
+          }
 
-      if (exists) {
-        console.log(`Skipping existing file: ${destinationPath}`);
-        skipped += 1;
-        continue;
-      }
+          const exists = await fs.promises
+            .access(destinationPath, fs.constants.F_OK)
+            .then(() => true)
+            .catch(() => false);
 
-      const downloadUrl = `${baseUrl}/api/assets/${asset.id}/original`;
-      let response;
-      try {
-        response = await fetch(downloadUrl, {
-          method: 'GET',
-          headers: downloadHeaders,
+          if (exists) {
+            console.log(`[worker ${workerId}] Skipping existing file: ${destinationPath}`);
+            skipped += 1;
+            return;
+          }
+
+          const downloadUrl = `${baseUrl}/api/assets/${asset.id}/original`;
+          let response;
+          try {
+            response = await fetch(downloadUrl, {
+              method: 'GET',
+              headers: downloadHeaders,
+            });
+          } catch (error) {
+            console.error(`[worker ${workerId}] Failed to download ${asset.id}: ${error.message}`);
+            return;
+          }
+
+          if (!response.ok) {
+            console.error(
+              `[worker ${workerId}] Failed to download ${asset.id}: ${response.status} ${response.statusText}`
+            );
+            return;
+          }
+
+          try {
+            await downloadToFile(response, destinationPath);
+            downloaded += 1;
+            console.log(`[worker ${workerId}] Saved ${destinationPath}`);
+          } catch (error) {
+            console.error(`[worker ${workerId}] Error writing ${destinationPath}: ${error.message}`);
+          }
         });
-      } catch (error) {
-        console.error(`Failed to download ${asset.id}: ${error.message}`);
-        continue;
-      }
 
-      if (!response.ok) {
-        console.error(`Failed to download ${asset.id}: ${response.status} ${response.statusText}`);
-        continue;
-      }
-
-      try {
-        await downloadToFile(response, destinationPath);
-        downloaded += 1;
-        console.log(`Saved ${destinationPath}`);
-      } catch (error) {
-        console.error(`Error writing ${destinationPath}: ${error.message}`);
-      }
+      downloadTasks.push(
+        task.catch((error) => {
+          console.error(`Unexpected error during download of ${asset.id}: ${error.message}`);
+        })
+      );
     }
 
     const nextPage = searchResult.assets ? searchResult.assets.nextPage : null;
@@ -309,6 +377,10 @@ async function main() {
       console.warn(`Non-numeric nextPage value "${nextPage}". Falling back to sequential pagination.`);
       page += 1;
     }
+  }
+
+  if (!dryRun) {
+    await Promise.allSettled(downloadTasks);
   }
 
   const elapsedMs = Number(process.hrtime.bigint() - startTime) / 1_000_000;

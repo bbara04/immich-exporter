@@ -32,6 +32,7 @@ node immich-exporter.js
 - `--end-date` – Inclusive date (UTC) for the last asset to fetch; sends `takenBefore`.
 - `--output` – Destination directory (default: `./downloads`). Files are stored as `YYYY/MM/<originalFileName>`.
 - `--page-size` – Number of assets per metadata query (default: `100`, maximum `1000`).
+- `--concurrency` – Parallel downloads (default: `4`). Each worker streams one asset at a time.
 - `--dry-run` – List matching assets without downloading anything.
 - `--help` – Show the built-in help text.
 
@@ -61,5 +62,6 @@ node immich-exporter.js --dry-run --base-url ... --api-key ...
 
 ## Notes
 
-- The script currently downloads assets sequentially to keep it single-threaded. The internal structure (`downloadToFile` and the asset loop) is ready to be parallelised in future updates.
+- Downloads are executed in parallel using a configurable worker pool (`--concurrency`). Increase the value carefully if your server or network can handle more simultaneous transfers.
+- Console output labels each completed download (or skipped file) with the worker ID that handled it, making it easier to trace parallel activity.
 - If you plan on downloading large collections, consider increasing `--page-size` to reduce the number of metadata queries.
